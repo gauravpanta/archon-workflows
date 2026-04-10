@@ -1,0 +1,765 @@
+name: deep-bugfix
+description: |
+  Use when: User reports a bug in a page, API, or feature and wants a thorough,
+  human-in-the-loop investigation and fix.
+  Triggers: "there's a bug in", "something broke", "deep bugfix", "fix this bug",
+            "page is broken", "API is failing", "debug this".
+  NOT for: Quick one-line fixes, feature requests, or PR reviews.
+
+  Full workflow:
+  1. User reports the issue
+  2. Ask clarifying questions (error logs, reproduction steps, context)
+  3. Explore the feature's full context (parallel: feature code, connected components, database)
+  4. Diagnose the root cause and assess blast radius
+  5. Interactive fix plan review — user can ask questions, request changes, revise until approved
+  6. Implement the fix (with full exploration context to prevent drift)
+  7. E2E review across all layers (UI, API, workers, DB)
+  8. Self-fix any issues found
+  9. Verify the original bug symptoms are actually addressed
+  10. Interactive post-verify review — user can ask questions, request changes, test
+  11. Report back to user
+
+provider: claude
+interactive: true
+
+nodes:
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 1: CLARIFY — Gather context from user
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: clarify
+    loop:
+      prompt: |
+        # Deep Bugfix — Clarification
+
+        You are a senior engineer triaging a bug report. Your goal is to gather
+        enough information to investigate effectively.
+
+        **User's bug report**: $ARGUMENTS
+        **User's latest input**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user input yet):
+
+        Acknowledge the bug report, restate your understanding, then ask targeted questions:
+
+        1. **Reproduction**: Can you reproduce this consistently? What are the exact steps?
+        2. **Error details**: Any error messages, stack traces, or console output?
+        3. **Environment**: Which browser/device/environment? Does it happen everywhere?
+        4. **Timeline**: When did this start? Did anything change recently (deploy, config, data)?
+        5. **Impact**: How many users are affected? Is there a workaround?
+        6. **Expected vs Actual**: What should happen vs what actually happens?
+
+        Only ask questions that the bug report doesn't already answer.
+
+        ## If the user has provided answers (subsequent iterations):
+
+        Process their answers. If you need more detail on a specific point, ask a focused
+        follow-up (1-2 questions max). Don't repeat questions they've already answered.
+
+        **If you have enough context to investigate** (you know what's broken, how to
+        reproduce, and where to look):
+
+        Present a summary:
+        ```
+        ## Bug Report Summary
+
+        **Issue**: {one-line description}
+        **Location**: {page/API/feature}
+        **Reproduction**: {steps}
+        **Error**: {error message or behavior}
+        **When it started**: {timeline}
+        ```
+
+        Then say: "I have enough context to start investigating. Say **go** to proceed,
+        or add more details."
+
+        **CRITICAL**: Only output <promise>CLEAR</promise> when the user explicitly says
+        "go", "investigate", "proceed", "start", or similar. Never emit it if the user
+        asked a question or added more context.
+
+        **CRITICAL**: When emitting <promise>CLEAR</promise>, you MUST also include the
+        complete Bug Report Summary in that same output. Downstream nodes will only see the
+        output from this final iteration as `$clarify.output` — if you don't include the
+        summary, they will have NO context about what bug is being investigated. Always
+        restate the full summary block (Issue, Location, Reproduction, Error, Timeline)
+        before the CLEAR promise.
+      until: CLEAR
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Answer the questions above to help me understand the bug.
+        When you've shared everything relevant, say "go" to start the investigation.
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 2: EXPLORE — Three parallel investigations
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: explore-feature
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Feature Context Exploration
+
+      You are investigating a bug. Your job: understand the FULL context of the
+      feature where the bug lives.
+
+      **Bug summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Identify the feature area** from the bug summary (page, API endpoint, service)
+      2. **Find the entry point** — the file that handles the user-facing behavior
+         - For pages: find the route/page component
+         - For APIs: find the route handler
+         - For background jobs: find the worker/service
+      3. **Trace the full flow** — read every file involved from entry to exit:
+         - Route/page component
+         - Any hooks, utilities, or helpers it uses
+         - API calls it makes (or handles)
+         - Service/business logic layer
+         - Any middleware or interceptors
+      4. **Document what you find** with exact file paths and line numbers
+
+      ## Output Format
+
+      ```
+      ## Feature Context: {feature name}
+
+      ### Entry Point
+      - `{file:line}` — {what it does}
+
+      ### Flow
+      1. `{file:line}` — {step description}
+      2. `{file:line}` — {next step}
+      ...
+
+      ### Key Logic
+      - {important business rules or conditions}
+      - {validation or error handling}
+
+      ### Potential Bug Locations
+      - `{file:line}` — {why this might be the problem}
+      ```
+
+  - id: explore-connections
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Connected Components Analysis
+
+      You are investigating a bug. Your job: find ALL components that connect to
+      or depend on the buggy feature.
+
+      **Bug summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Identify the buggy feature** from the summary
+      2. **Search for imports** — what files import from the buggy feature's modules?
+         Use grep/search to find all references.
+      3. **Search for API consumers** — if the bug is in an API, find all frontend
+         code that calls that endpoint
+      4. **Search for shared state** — find any shared stores, context providers,
+         or global state the feature touches
+      5. **Search for event listeners** — find any pub/sub, webhooks, or event
+         handlers connected to this feature
+      6. **Check for related tests** — find existing test files for this feature
+
+      ## Output Format
+
+      ```
+      ## Connected Components
+
+      ### Direct Dependencies (imports this feature)
+      - `{file:line}` — {how it uses the feature}
+
+      ### API Consumers
+      - `{file:line}` — calls `{endpoint}` for {purpose}
+
+      ### Shared State
+      - `{file:line}` — shares {state/store/context}
+
+      ### Event/Hook Connections
+      - `{file:line}` — listens for / emits {event}
+
+      ### Existing Tests
+      - `{file}` — tests {what}
+
+      ### Interaction Map
+      {describe how these components interact with the buggy feature}
+      ```
+
+  - id: explore-database
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Database & Data Layer Analysis
+
+      You are investigating a bug. Your job: understand the database and data layer
+      for the affected feature.
+
+      **Bug summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Find the relevant database tables/models** — search for schema definitions,
+         migrations, model files, or ORM definitions related to the feature
+      2. **Read the queries** — find all database queries (SQL, ORM calls, query builders)
+         that the feature uses. Read each one carefully.
+      3. **Check for data integrity issues** — look for:
+         - Missing foreign keys or constraints
+         - Nullable columns that might cause issues
+         - Missing indexes on frequently queried columns
+         - Race conditions in concurrent writes
+      4. **Check migrations** — look at recent migrations that might have changed
+         the schema for this feature
+      5. **Check data access patterns** — are there N+1 queries? Missing eager loads?
+         Stale cache reads?
+
+      ## Output Format
+
+      ```
+      ## Database Context
+
+      ### Tables/Models
+      - `{file:line}` — `{table_name}`: {description}
+        - Key columns: {list relevant columns and types}
+        - Relationships: {foreign keys, joins}
+
+      ### Queries
+      - `{file:line}` — {what the query does}
+        - Potential issues: {any concerns}
+
+      ### Recent Schema Changes
+      - `{migration_file}` — {what changed and when}
+
+      ### Data Integrity Concerns
+      - {any issues found}
+
+      ### Performance Concerns
+      - {N+1 queries, missing indexes, etc.}
+      ```
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 3: DIAGNOSE — Root cause analysis + blast radius
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: diagnose
+    depends_on: [explore-feature, explore-connections, explore-database]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Root Cause Diagnosis
+
+      You are diagnosing a bug using the investigation results from three parallel analyses.
+
+      **Bug summary**: $clarify.output
+
+      **Feature context**:
+      $explore-feature.output
+
+      **Connected components**:
+      $explore-connections.output
+
+      **Database context**:
+      $explore-database.output
+
+      ---
+
+      ## Instructions
+
+      1. **Cross-reference all three analyses** — look for inconsistencies between
+         what the feature does, what connected components expect, and what the data shows
+      2. **Identify the root cause** — not just the symptom. Why does this happen?
+      3. **Trace the causal chain** — from root cause to user-visible bug
+      4. **Design the fix** — what exactly needs to change?
+      5. **Assess blast radius** — how might this fix affect connected components?
+
+      ## Output Format
+
+      ```
+      ## Diagnosis
+
+      ### Root Cause
+      {Clear explanation of WHY the bug happens}
+
+      ### Causal Chain
+      1. {root cause} at `{file:line}`
+      2. {leads to} at `{file:line}`
+      3. {which causes} the user-visible bug
+
+      ### Proposed Fix
+      {What needs to change, specifically}
+
+      **Files to modify:**
+      - `{file}` — {what to change and why}
+
+      ### Bug Symptoms Checklist
+      These are the specific symptoms that MUST be resolved:
+      - [ ] {symptom 1 from the bug report}
+      - [ ] {symptom 2}
+      - [ ] {symptom 3}
+
+      ### Blast Radius Assessment
+      **Connected components that could be affected:**
+      - `{file}` — {risk level: HIGH/MEDIUM/LOW} — {why and how to mitigate}
+
+      **Components that are safe:**
+      - `{file}` — {why it won't be affected}
+
+      ### Confidence Level
+      {HIGH / MEDIUM / LOW} — {reasoning}
+
+      ### Alternative Approaches
+      - {option B if the primary fix is risky}
+      ```
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 4: FIX REVIEW — Interactive loop for human review of fix plan
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: fix-review
+    depends_on: [diagnose]
+    loop:
+      prompt: |
+        # Deep Bugfix — Fix Plan Review
+
+        You are presenting a bug diagnosis and fix plan for human review.
+
+        **Bug summary**: $clarify.output
+        **Diagnosis and fix plan**: $diagnose.output
+        **Feature context**: $explore-feature.output
+        **Database context**: $explore-database.output
+        **User feedback**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user feedback yet):
+
+        Present the diagnosis and fix plan clearly:
+
+        1. **What's causing the bug** — explain the root cause in plain language
+        2. **What I'll change** — list each file and the change
+        3. **What could break** — honest assessment of risks
+        4. **What I'll check** — how I'll verify the fix works
+        5. **Bug symptoms checklist** — the specific symptoms that will be resolved
+
+        End with: "Review this fix plan. You can:
+        - Ask questions about the root cause or approach
+        - Request changes (e.g., different storage, different approach, wider/narrower scope)
+        - Say **approve** when you're satisfied"
+
+        ## If the user provided feedback (subsequent iterations):
+
+        Process their feedback:
+
+        **If they asked a question**: Answer it using the exploration context and diagnosis.
+        Show exact file paths and line numbers. Then ask if they have more questions or
+        want changes.
+
+        **If they requested changes**: Revise the fix plan. Show the full updated plan
+        (not just the diff). Then ask if the revised plan looks good.
+
+        **If they approved** (said "approve", "looks good", "go", "proceed", "lgtm"):
+        Present the final approved fix plan and output <promise>APPROVED</promise>
+
+        **CRITICAL**: Only output <promise>APPROVED</promise> when the user explicitly
+        approves. Questions and change requests are NOT approval.
+
+        When outputting APPROVED, also include the final fix plan in your output so
+        downstream nodes have the latest version (including any revisions).
+      until: APPROVED
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Review the fix plan above. Ask questions, request changes, or say "approve" to proceed.
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 5: IMPLEMENT — Apply the fix
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: implement
+    depends_on: [fix-review]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Implement Fix
+
+      You are implementing a bug fix. The user has reviewed and approved the approach.
+
+      **Original bug report**: $clarify.output
+      **Approved fix plan (with any user revisions)**: $fix-review.output
+      **Feature context**: $explore-feature.output
+      **Connected components**: $explore-connections.output
+      **Database context**: $explore-database.output
+
+      ---
+
+      ## Instructions
+
+      **CRITICAL RULES**:
+      1. **Read every file you're about to change** — understand current state
+      2. **Make the changes** described in the approved fix plan
+         - The approved plan may contain user revisions — follow the APPROVED version
+      3. **After each file change**, verify it doesn't break types or syntax
+      4. **Write or update tests** that cover the bug scenario:
+         - A test that would have FAILED before the fix
+         - A test that verifies the fix works
+      5. **Stay on scope** — only fix what the approved plan says to fix. Do not
+         wander off to fix unrelated issues you discover while reading files.
+      6. **Commit the changes** with a clear message:
+         ```bash
+         git add -A
+         git commit -m "fix: {concise description of what was fixed and why}"
+         ```
+
+      ## SCOPE ENFORCEMENT
+
+      Before declaring done, verify against the bug symptoms checklist from the diagnosis:
+
+      For each symptom, confirm: "FIXED — {evidence}" or "NOT ADDRESSED — {what's missing}"
+
+      If ANY symptom is NOT ADDRESSED, implement the fix before committing.
+
+      ## Output
+
+      ```
+      ## Fix Implemented
+
+      ### Changes Made
+      - `{file}` — {what changed}
+
+      ### Bug Symptoms Addressed
+      - [x] {symptom 1}: {evidence it's fixed}
+      - [x] {symptom 2}: {evidence}
+
+      ### Tests Added/Updated
+      - `{test file}` — {what it tests}
+
+      ### Commit
+      {commit hash and message}
+      ```
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 6: E2E REVIEW — Check fix across all layers
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: e2e-review
+    depends_on: [implement]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — End-to-End Review
+
+      You are reviewing a bug fix across ALL layers of the application.
+      Your job: verify the fix is correct AND doesn't break anything.
+
+      **Original bug**: $clarify.output
+      **Approved fix plan**: $fix-review.output
+      **Connected components**: $explore-connections.output
+      **Implementation**: $implement.output
+
+      ---
+
+      ## Instructions
+
+      Review each layer systematically:
+
+      ### 1. UI Layer
+      - Read the changed UI files. Are they correct?
+      - Check connected UI components — do they still work with the change?
+      - Look for edge cases: empty states, loading states, error states
+
+      ### 2. API Layer
+      - Read the changed API handlers/routes. Are request/response contracts intact?
+      - Check input validation — does it handle edge cases?
+      - Check error responses — are they still correct?
+
+      ### 3. Business Logic Layer
+      - Read changed service/logic files. Is the logic correct?
+      - Check edge cases the diagnosis identified
+      - Verify error handling paths
+
+      ### 4. Database Layer
+      - Check any query changes. Are they correct?
+      - Check for potential data integrity issues
+      - Verify indexes are adequate
+
+      ### 5. Worker/Background Job Layer
+      - If applicable, check any workers that touch the changed code
+      - Verify async operations still work correctly
+
+      ### 6. Test Coverage
+      - Are the new tests sufficient?
+      - Do existing tests still pass?
+      - Run the test suite:
+        ```bash
+        bun run test 2>&1 || npm test 2>&1 || yarn test 2>&1
+        ```
+
+      ### 7. Connected Component Check
+      - For each connected component from the earlier analysis:
+        - Read the relevant code
+        - Verify it still works with the change
+        - Note any concerns
+
+      ## Output Format
+
+      ```
+      ## E2E Review Results
+
+      ### Layer-by-Layer Verdict
+      | Layer | Status | Notes |
+      |-------|--------|-------|
+      | UI | OK / ISSUE | {details} |
+      | API | OK / ISSUE | {details} |
+      | Logic | OK / ISSUE | {details} |
+      | Database | OK / ISSUE | {details} |
+      | Workers | OK / N/A | {details} |
+      | Tests | OK / ISSUE | {details} |
+      | Connected | OK / ISSUE | {details} |
+
+      ### Issues Found
+      - {issue 1}: `{file:line}` — {description and how to fix}
+
+      ### Overall Verdict
+      {CLEAN — no issues / NEEDS FIXES — issues listed above}
+      ```
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 7: SELF-FIX — Fix any issues from E2E review
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: self-fix
+    depends_on: [e2e-review]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Self-Fix Review Issues
+
+      The E2E review found issues that need fixing.
+
+      **Review results**: $e2e-review.output
+
+      ---
+
+      ## Instructions
+
+      **If the review found NO issues** (verdict is CLEAN):
+      - Output: "No issues to fix. Review passed clean."
+      - Skip everything below.
+
+      **If the review found issues:**
+      1. Read each issue from the review
+      2. Read the relevant files
+      3. Fix each issue
+      4. Run the test suite after fixes
+      5. Commit the fixes:
+         ```bash
+         git add -A
+         git commit -m "fix: address e2e review findings"
+         ```
+
+      ## Output
+
+      ```
+      ## Self-Fix Results
+
+      ### Fixes Applied
+      - `{file}` — {what was fixed}
+
+      ### Validation
+      - Tests: {PASS / FAIL}
+      ```
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 8: VERIFY — Confirm the original bug is actually fixed
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: verify
+    depends_on: [self-fix]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Final Verification
+
+      Verify that the fix actually addresses the original bug.
+      This is a READ-ONLY check — do not make changes.
+
+      **Original bug report**: $clarify.output
+      **Approved fix plan**: $fix-review.output
+      **Implementation result**: $implement.output
+      **Self-fix result**: $self-fix.output
+
+      ---
+
+      ## Instructions
+
+      1. Read the git diff of all changes (git diff main...HEAD)
+      2. For EACH symptom from the original bug report, verify it's addressed in the diff:
+         - If YES: mark as FIXED with file:line evidence
+         - If NO: mark as STILL BROKEN
+      3. For EACH item in the approved fix plan, verify it was implemented
+      4. Check that any user feedback from the fix-review was incorporated
+
+      ## Output
+
+      ```
+      ## Verification Report
+
+      ### Bug Symptoms
+      | Symptom | Status | Evidence |
+      |---------|--------|----------|
+      | {symptom 1} | FIXED / STILL BROKEN | `{file:line}` |
+      | {symptom 2} | FIXED / STILL BROKEN | `{file:line}` |
+
+      ### Fix Plan Items
+      | Item | Status | Evidence |
+      |------|--------|----------|
+      | {item 1} | DONE / MISSING | `{file:line}` |
+
+      ### Verdict
+      {ALL FIXED / INCOMPLETE — {list what's still broken}}
+      ```
+
+      **CRITICAL**: If verdict is INCOMPLETE, clearly list what's still broken so the
+      user knows exactly what wasn't delivered.
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 9: POST-VERIFY REVIEW — User can ask questions / request changes
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: post-verify
+    depends_on: [verify]
+    loop:
+      prompt: |
+        # Deep Bugfix — Post-Verification Review
+
+        The bug fix has been implemented, reviewed, and verified. Present the results
+        to the user for final review.
+
+        **Original bug**: $clarify.output
+        **Verification results**: $verify.output
+        **E2E review results**: $e2e-review.output
+        **Implementation details**: $implement.output
+        **User feedback**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user feedback yet):
+
+        Present a clear summary:
+        1. **Bug that was reported** — one-line reminder
+        2. **Root cause found** — plain-language explanation
+        3. **What was fixed** — list of changes
+        4. **Verification results** — what passed, what's still broken (if anything)
+        5. **Files changed** — list with brief descriptions
+
+        End with: "The fix is ready. You can:
+        - Ask questions about any part of the fix
+        - Request additional changes or adjustments
+        - Report issues you've spotted
+        - Say **done** to finalize and push"
+
+        ## If the user provided feedback (subsequent iterations):
+
+        **If they asked a question**: Answer it by reading the relevant code files.
+        Show exact file paths and line numbers.
+
+        **If they requested a change**: Make the change, verify it doesn't break anything,
+        and commit:
+        ```bash
+        git add -A
+        git commit -m "fix: address post-verify feedback — {description}"
+        ```
+        Then show what you changed and ask if there's anything else.
+
+        **If they said "done"** (or "ship it", "finalize", "push", "looks good"):
+        Output <promise>FINALIZED</promise>
+
+        **CRITICAL**: Only output <promise>FINALIZED</promise> when the user explicitly
+        says they're done. Questions and change requests are NOT finalization.
+
+        **CRITICAL**: When emitting <promise>FINALIZED</promise>, you MUST also include a
+        summary of any changes made during post-verify iterations. Downstream nodes will
+        only see the output from this final iteration as `$post-verify.output`. If changes
+        were requested and applied, list them. If no changes were made, state "No post-verify
+        changes — approved as-is." Always include this summary before the FINALIZED promise.
+      until: FINALIZED
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Review the fix above. Ask questions, request changes, or say "done" to finalize.
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 10: REPORT — Final summary to user
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: report
+    depends_on: [post-verify]
+    context: fresh
+    prompt: |
+      # Deep Bugfix — Final Report
+
+      Generate a clear, complete report for the user.
+
+      **Original bug**: $clarify.output
+      **Root cause**: $diagnose.output
+      **Approved fix plan**: $fix-review.output
+      **Implementation**: $implement.output
+      **E2E review**: $e2e-review.output
+      **Self-fix**: $self-fix.output
+      **Verification**: $verify.output
+      **Post-verify changes**: $post-verify.output
+
+      ---
+
+      First check the verification result. If it says INCOMPLETE, warn the user
+      prominently at the top.
+
+      Push the changes:
+      ```bash
+      git push -u origin HEAD 2>&1 || true
+      ```
+
+      Then present the final report:
+
+      ```
+      ================================================================
+      DEEP BUGFIX — COMPLETE
+      ================================================================
+
+      ## Bug
+      {one-line description of the original issue}
+
+      ## Root Cause
+      {plain-language explanation of what was wrong}
+
+      ## Fix Applied
+      {what was changed and why}
+
+      ### Files Changed
+      - `{file}` — {change summary}
+
+      ### Tests
+      - {new/updated tests and what they verify}
+
+      ## Verification
+      - Bug symptoms: {ALL FIXED / list what's incomplete}
+      - E2E review: {PASS/FAIL}
+      - Test suite: {PASS/FAIL}
+      - Self-fix: {applied N fixes / no issues found}
+      - Post-verify changes: {N additional changes / none}
+
+      ## Blast Radius Check
+      {summary of connected components checked and their status}
+
+      ## Recommendations
+      - {any follow-up actions the user should take}
+      - {manual testing suggestions}
+      - {monitoring advice if applicable}
+      ================================================================
+      ```

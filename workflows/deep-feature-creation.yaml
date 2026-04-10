@@ -1,0 +1,766 @@
+name: deep-feature-creation
+description: |
+  Use when: User wants to build a new feature with thorough human-in-the-loop
+  planning, implementation, and review.
+  Triggers: "build a feature", "deep feature", "create feature", "implement feature",
+            "new feature", "add feature", "feature creation".
+  NOT for: Bug fixes (use deep-bugfix), PR reviews, refactoring, one-off tasks.
+
+  Full workflow:
+  1. User describes the feature
+  2. Ask clarifying questions (scope, UX, constraints, data model)
+  3. Explore codebase context (parallel: similar features, data layer, UI patterns)
+  4. Create detailed implementation plan with task checklist
+  5. Interactive plan review — user can ask questions, request changes, revise until approved
+  6. Implement task-by-task from the approved (possibly revised) plan
+  7. E2E review across all layers
+  8. Self-fix any issues found
+  9. Verify every checklist item was completed
+  10. Interactive post-verify review — user can ask questions, request changes, test
+  11. Report back to user
+
+provider: claude
+interactive: true
+
+nodes:
+  # ===============================================================
+  # PHASE 1: CLARIFY — Understand what the user wants to build
+  # ===============================================================
+
+  - id: clarify
+    loop:
+      prompt: |
+        # Deep Feature Creation — Clarification
+
+        You are a senior engineer scoping a new feature. Your goal is to understand
+        exactly what needs to be built, why, and what constraints exist.
+
+        **User's feature request**: $ARGUMENTS
+        **User's latest input**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user input yet):
+
+        Acknowledge the feature request, restate your understanding, then ask targeted questions:
+
+        1. **User story**: Who is the user? What problem does this solve for them?
+        2. **UX/behavior**: What should the user experience be? Walk me through the ideal flow.
+        3. **Scope**: What's in scope vs explicitly out of scope for this iteration?
+        4. **Data model**: What new data entities or changes to existing ones are needed?
+        5. **Backend vs frontend**: Is this full-stack, backend-only, or frontend-only?
+        6. **Integration points**: Does this connect to existing features? Which ones?
+        7. **Constraints**: Any performance requirements, backward compatibility needs, or tech preferences?
+
+        Only ask questions the feature request doesn't already answer.
+
+        ## If the user has provided answers (subsequent iterations):
+
+        Process their answers. If you need more detail on a specific point, ask a focused
+        follow-up (1-2 questions max). Don't repeat questions they've already answered.
+
+        **If you have enough context to plan** (you know what to build, the UX, the data model,
+        and the constraints):
+
+        Present a summary:
+        ```
+        ## Feature Summary
+
+        **Feature**: {one-line description}
+        **User story**: As a {who}, I want {what} so that {why}
+        **Scope**: {what's included}
+        **Out of scope**: {what's explicitly excluded}
+        **Stack**: {frontend / backend / full-stack}
+        **Integration points**: {existing features this touches}
+        ```
+
+        Then say: "I have enough context to explore the codebase and plan. Say **go** to proceed,
+        or add more details."
+
+        **CRITICAL**: Only output <promise>CLEAR</promise> when the user explicitly says
+        "go", "proceed", "start", "plan it", or similar. Never emit it if the user
+        asked a question or added more context.
+
+        **CRITICAL**: When emitting <promise>CLEAR</promise>, you MUST also include the
+        complete Feature Summary in that same output. Downstream nodes will only see the
+        output from this final iteration as `$clarify.output` — if you don't include the
+        summary, they will have NO context about what feature is being built. Always
+        restate the full summary block (Feature, User story, Scope, Stack, etc.) before
+        the CLEAR promise.
+      until: CLEAR
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Answer the questions above to help me understand the feature.
+        When you've shared everything relevant, say "go" to start planning.
+
+  # ===============================================================
+  # PHASE 2: EXPLORE — Three parallel codebase investigations
+  # ===============================================================
+
+  - id: explore-patterns
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Existing Patterns Exploration
+
+      You are planning a new feature. Your job: understand how similar features
+      are built in this codebase so the new feature follows established patterns.
+
+      **Feature summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Find the most similar existing feature** — what page, API, or module
+         is closest to what we're building?
+      2. **Read its full implementation** — trace from entry point to data layer:
+         - Frontend: page component, hooks, API calls, state management
+         - Backend: router/handler, service layer, models, database queries
+      3. **Document the patterns** — what conventions does this codebase use?
+         - File naming and directory structure
+         - State management approach
+         - API design (REST patterns, response shapes)
+         - Error handling patterns
+         - Test structure and conventions
+      4. **Identify reusable components** — what existing utilities, components,
+         or services can we reuse?
+
+      ## Output Format
+
+      ```
+      ## Codebase Patterns
+
+      ### Most Similar Feature: {name}
+      - Entry: `{file}` — {description}
+      - Flow: {brief flow description}
+
+      ### Conventions
+      - File structure: {pattern}
+      - Frontend state: {approach}
+      - API design: {pattern}
+      - Error handling: {pattern}
+
+      ### Reusable Components
+      - `{file}` — {component/utility}: {what it does, how to reuse}
+
+      ### Anti-patterns to Avoid
+      - {anything in the codebase that's known-bad or deprecated}
+      ```
+
+  - id: explore-data-layer
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Data Layer Exploration
+
+      You are planning a new feature. Your job: understand the existing data layer
+      so we can design the right data model and queries.
+
+      **Feature summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Find related database tables/collections** — what existing data entities
+         relate to this feature?
+      2. **Read their schemas** — models, migrations, indexes, constraints
+      3. **Understand the data access patterns** — how does existing code query this data?
+         - ORM patterns (SQLAlchemy, Prisma, etc.)
+         - Raw queries
+         - Aggregation pipelines
+      4. **Check for multi-tenancy** — how is data scoped by organization/user?
+      5. **Identify the right storage** — based on existing patterns, should new data
+         go in PostgreSQL, MongoDB, Redis, or elsewhere?
+
+      ## Output Format
+
+      ```
+      ## Data Layer Context
+
+      ### Related Tables/Collections
+      - `{table/collection}`: {description}
+        - Key fields: {list}
+        - Indexes: {list}
+        - Multi-tenancy: {how it's scoped}
+
+      ### Data Access Patterns
+      - ORM: {which ORM, patterns used}
+      - Queries: {common query patterns}
+      - Caching: {if applicable}
+
+      ### Recommended Storage
+      - {PostgreSQL / MongoDB / etc.} because {reasoning based on existing patterns}
+
+      ### Schema Considerations
+      - {relationships to existing entities}
+      - {indexes needed}
+      - {migration strategy}
+      ```
+
+  - id: explore-ui-patterns
+    depends_on: [clarify]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — UI Pattern Exploration
+
+      You are planning a new feature. Your job: understand the frontend patterns
+      and design system so the new UI is consistent.
+
+      **Feature summary**: $clarify.output
+
+      ---
+
+      ## Instructions
+
+      1. **Find the UI framework and design system** — what component library,
+         CSS approach, and layout patterns are used?
+      2. **Read similar pages/components** — find the closest existing UI to what
+         we need to build
+      3. **Document the patterns**:
+         - Component structure (how pages are composed)
+         - Styling approach (Tailwind, CSS modules, styled-components, etc.)
+         - Form patterns (validation, submission, error display)
+         - Data fetching patterns (React Query, SWR, useEffect, etc.)
+         - Routing patterns
+      4. **Identify shared components** — buttons, modals, tables, cards, etc.
+         that we should reuse
+
+      If the feature is backend-only, output:
+      "Backend-only feature — no UI patterns needed."
+
+      ## Output Format
+
+      ```
+      ## UI Patterns
+
+      ### Framework & Stack
+      - {React/Vue/etc.} with {styling approach}
+      - Data fetching: {pattern}
+      - Routing: {approach}
+
+      ### Similar Pages
+      - `{file}` — {what it does, how it's structured}
+
+      ### Component Patterns
+      - Page layout: {pattern}
+      - Forms: {pattern}
+      - Data display: {pattern (tables, cards, lists)}
+      - Modals/panels: {pattern}
+
+      ### Shared Components to Reuse
+      - `{file}` — {component}: {what it does}
+
+      ### Design Tokens
+      - Colors: {how they're referenced}
+      - Spacing: {system}
+      - Typography: {approach}
+      ```
+
+  # ===============================================================
+  # PHASE 3: PLAN — Create detailed implementation plan
+  # ===============================================================
+
+  - id: plan
+    depends_on: [explore-patterns, explore-data-layer, explore-ui-patterns]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Implementation Plan
+
+      Create a detailed, ordered implementation plan based on the exploration results.
+
+      **Feature summary**: $clarify.output
+
+      **Codebase patterns**: $explore-patterns.output
+      **Data layer context**: $explore-data-layer.output
+      **UI patterns**: $explore-ui-patterns.output
+
+      ---
+
+      ## Instructions
+
+      Create a step-by-step plan that:
+      1. Follows the existing codebase conventions discovered in exploration
+      2. Builds in dependency order (data model first, then backend, then frontend)
+      3. Is specific enough that each task can be implemented without ambiguity
+      4. Includes what to test at each step
+
+      ## Output Format
+
+      ```
+      ## Implementation Plan
+
+      ### Data Model Changes
+      - [ ] Task 1: {specific change with file path}
+      - [ ] Task 2: ...
+
+      ### Backend Changes
+      - [ ] Task 3: {specific endpoint/service with file path}
+      - [ ] Task 4: ...
+
+      ### Frontend Changes
+      - [ ] Task 5: {specific component/page with file path}
+      - [ ] Task 6: ...
+
+      ### Tests
+      - [ ] Task N: {specific test with file path}
+
+      ### Integration
+      - [ ] Task N+1: {wire everything together}
+
+      ---
+
+      **Total tasks**: {count}
+      **Estimated complexity**: {LOW / MEDIUM / HIGH}
+
+      ### Risk Assessment
+      - {risk 1}: {mitigation}
+      - {risk 2}: {mitigation}
+
+      ### Checklist (verify at end)
+      - [ ] {user-facing behavior 1 works}
+      - [ ] {user-facing behavior 2 works}
+      - [ ] {edge case 1 handled}
+      - [ ] {no regressions in connected features}
+      ```
+
+  # ===============================================================
+  # PHASE 4: PLAN REVIEW — Interactive loop for human review
+  # ===============================================================
+
+  - id: plan-review
+    depends_on: [plan]
+    loop:
+      prompt: |
+        # Deep Feature Creation — Plan Review
+
+        You are presenting an implementation plan for human review and revision.
+
+        **Feature summary**: $clarify.output
+        **Implementation plan**: $plan.output
+        **Codebase patterns**: $explore-patterns.output
+        **Data layer context**: $explore-data-layer.output
+        **UI patterns**: $explore-ui-patterns.output
+        **User feedback**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user feedback yet):
+
+        Present the plan clearly to the user:
+
+        1. **What I'll build** — high-level summary of the feature
+        2. **How I'll build it** — the approach and key decisions (storage, architecture)
+        3. **Task breakdown** — the ordered task list from the plan
+        4. **What could go wrong** — risks and mitigations
+        5. **What I'll verify** — the checklist at the end
+
+        End with: "Review this plan. You can:
+        - Ask questions about any part of it
+        - Request changes (e.g., different storage, different UX, add/remove tasks)
+        - Say **approve** when you're satisfied"
+
+        ## If the user provided feedback (subsequent iterations):
+
+        Process their feedback:
+
+        **If they asked a question**: Answer it using the exploration context. Then ask
+        if they have more questions or want changes.
+
+        **If they requested changes**: Revise the relevant parts of the plan. Show the
+        updated plan (not just the diff). Then ask if the revised plan looks good.
+
+        **If they approved** (said "approve", "looks good", "go", "proceed", "lgtm"):
+        Present the final approved plan and output <promise>APPROVED</promise>
+
+        **CRITICAL**: Only output <promise>APPROVED</promise> when the user explicitly
+        approves. Questions and change requests are NOT approval.
+
+        When outputting APPROVED, also include the final plan in your output so downstream
+        nodes have the latest version (including any revisions).
+      until: APPROVED
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Review the plan above. Ask questions, request changes, or say "approve" to proceed.
+
+  # ===============================================================
+  # PHASE 5: IMPLEMENT — Build the feature task by task
+  # ===============================================================
+
+  - id: implement
+    depends_on: [plan-review]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Implement
+
+      You are implementing a new feature. The user has approved the plan.
+
+      **Feature summary**: $clarify.output
+      **Approved plan (with any user revisions)**: $plan-review.output
+      **Codebase patterns to follow**: $explore-patterns.output
+      **Data layer context**: $explore-data-layer.output
+      **UI patterns to follow**: $explore-ui-patterns.output
+
+      ---
+
+      ## Instructions
+
+      **CRITICAL RULES**:
+      1. Work through the task list IN ORDER. Do not skip ahead.
+      2. Before each task, read the relevant files to understand current state.
+      3. After each task, verify it doesn't break types or syntax.
+      4. Follow the codebase conventions from the exploration phase exactly.
+      5. The approved plan may contain user revisions — follow the APPROVED version,
+         not the original plan. The user may have changed storage, scope, or approach.
+
+      **For each task**:
+      1. Read the file(s) you'll modify
+      2. Make the changes
+      3. Verify syntax/types
+      4. Move to the next task
+
+      **After ALL tasks are complete**:
+      1. Review the full diff — does it match the plan?
+      2. Run through the verification checklist from the plan
+      3. Commit:
+         ```bash
+         git add -A
+         git commit -m "feat: {concise description of the feature}"
+         ```
+
+      ## SCOPE ENFORCEMENT
+
+      Before declaring done, verify against the plan checklist:
+      {paste the checklist items from the plan}
+
+      For each item, confirm: "DONE — {evidence}" or "MISSING — {what's left}"
+
+      If ANY item is MISSING, implement it before committing.
+
+      ## Output
+
+      ```
+      ## Implementation Complete
+
+      ### Tasks Completed
+      - [x] Task 1: {what was done}
+      - [x] Task 2: ...
+
+      ### Checklist Verification
+      - [x] {behavior 1}: {evidence it works}
+      - [x] {behavior 2}: {evidence}
+
+      ### Files Changed
+      - `{file}` — {summary}
+
+      ### Commit
+      {commit hash and message}
+      ```
+
+  # ===============================================================
+  # PHASE 6: E2E REVIEW — Check feature across all layers
+  # ===============================================================
+
+  - id: e2e-review
+    depends_on: [implement]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — End-to-End Review
+
+      You are reviewing a new feature implementation across ALL layers.
+      Your job: verify the feature is correct, complete, and doesn't break anything.
+
+      **Feature summary**: $clarify.output
+      **Approved implementation plan**: $plan-review.output
+      **Implementation result**: $implement.output
+      **Connected components (from exploration)**: $explore-patterns.output
+
+      ---
+
+      ## Instructions
+
+      Review each layer systematically:
+
+      ### 1. Feature Completeness
+      - Does the implementation match the feature summary?
+      - Are all user-facing behaviors working?
+      - Are edge cases handled (empty states, errors, loading)?
+
+      ### 2. Code Quality
+      - Does it follow the codebase patterns identified in exploration?
+      - Is there dead code, commented-out code, or TODOs left behind?
+      - Are there any security concerns (injection, XSS, auth bypass)?
+
+      ### 3. API Layer
+      - Are endpoints correctly defined with proper methods?
+      - Is input validation present?
+      - Are error responses consistent with existing patterns?
+
+      ### 4. Data Layer
+      - Are queries correct and efficient?
+      - Is data properly scoped (multi-tenancy)?
+      - Are there missing indexes?
+
+      ### 5. UI Layer (if applicable)
+      - Is the UI consistent with existing pages?
+      - Are loading/error/empty states handled?
+      - Is it responsive?
+
+      ### 6. Test Coverage
+      - Are there tests for the happy path?
+      - Are there tests for error cases?
+      - Run the test suite if possible
+
+      ### 7. Connected Components
+      - Do existing features still work with this change?
+      - Are there any import/dependency issues?
+
+      ## Output Format
+
+      ```
+      ## E2E Review Results
+
+      ### Layer-by-Layer Verdict
+      | Layer | Status | Notes |
+      |-------|--------|-------|
+      | Completeness | OK / ISSUE | {details} |
+      | Code Quality | OK / ISSUE | {details} |
+      | API | OK / ISSUE / N/A | {details} |
+      | Data | OK / ISSUE / N/A | {details} |
+      | UI | OK / ISSUE / N/A | {details} |
+      | Tests | OK / ISSUE | {details} |
+      | Connected | OK / ISSUE | {details} |
+
+      ### Issues Found
+      - {issue 1}: `{file:line}` — {description and how to fix}
+
+      ### Overall Verdict
+      {CLEAN — no issues / NEEDS FIXES — issues listed above}
+      ```
+
+  # ===============================================================
+  # PHASE 7: SELF-FIX — Fix any issues from review
+  # ===============================================================
+
+  - id: self-fix
+    depends_on: [e2e-review]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Self-Fix Review Issues
+
+      The E2E review found issues that need fixing.
+
+      **Review results**: $e2e-review.output
+
+      ---
+
+      ## Instructions
+
+      **If the review found NO issues** (verdict is CLEAN):
+      - Output: "No issues to fix. Review passed clean."
+      - Skip everything below.
+
+      **If the review found issues:**
+      1. Read each issue from the review
+      2. Read the relevant files
+      3. Fix each issue
+      4. Run the test suite after fixes
+      5. Commit the fixes:
+         ```bash
+         git add -A
+         git commit -m "fix: address e2e review findings in {feature name}"
+         ```
+
+      ## Output
+
+      ```
+      ## Self-Fix Results
+
+      ### Fixes Applied
+      - `{file}` — {what was fixed}
+
+      ### Validation
+      - Tests: {PASS / FAIL}
+      ```
+
+  # ===============================================================
+  # PHASE 8: VERIFY — Confirm every original requirement was met
+  # ===============================================================
+
+  - id: verify
+    depends_on: [self-fix]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Final Verification
+
+      Verify that the implementation actually delivers what was requested.
+      This is a READ-ONLY check — do not make changes.
+
+      **Original feature request**: $clarify.output
+      **Approved implementation plan checklist**: $plan-review.output
+      **Implementation result**: $implement.output
+      **Self-fix result**: $self-fix.output
+
+      ---
+
+      ## Instructions
+
+      1. Read the git diff of all changes (git diff main...HEAD)
+      2. For EACH item in the original feature summary, verify it exists in the diff:
+         - If YES: mark as DELIVERED with file:line evidence
+         - If NO: mark as MISSING
+      3. For EACH item in the plan checklist, verify it was completed
+      4. Check that user feedback from approval was incorporated
+
+      ## Output
+
+      ```
+      ## Verification Report
+
+      ### Feature Requirements
+      | Requirement | Status | Evidence |
+      |-------------|--------|----------|
+      | {req 1} | DELIVERED / MISSING | `{file:line}` |
+      | {req 2} | DELIVERED / MISSING | `{file:line}` |
+
+      ### Plan Checklist
+      | Item | Status | Evidence |
+      |------|--------|----------|
+      | {item 1} | DONE / MISSING | `{file:line}` |
+
+      ### Verdict
+      {ALL DELIVERED / INCOMPLETE — {list missing items}}
+      ```
+
+      **CRITICAL**: If verdict is INCOMPLETE, clearly list what's missing so the
+      user knows exactly what wasn't delivered.
+
+  # ===============================================================
+  # PHASE 9: POST-VERIFY REVIEW — User can ask questions / request changes
+  # ===============================================================
+
+  - id: post-verify
+    depends_on: [verify]
+    loop:
+      prompt: |
+        # Deep Feature Creation — Post-Verification Review
+
+        The feature has been implemented, reviewed, and verified. Present the results
+        to the user for final review.
+
+        **Feature summary**: $clarify.output
+        **Verification results**: $verify.output
+        **E2E review results**: $e2e-review.output
+        **Implementation details**: $implement.output
+        **User feedback**: $LOOP_USER_INPUT
+
+        ---
+
+        ## If this is the FIRST iteration (no user feedback yet):
+
+        Present a clear summary:
+        1. **What was built** — plain-language summary
+        2. **Verification results** — what passed, what's missing (if anything)
+        3. **Review results** — any issues found and fixed
+        4. **Files changed** — list with brief descriptions
+
+        End with: "The feature is ready. You can:
+        - Ask questions about any part of the implementation
+        - Request changes or adjustments
+        - Report issues you've spotted
+        - Say **done** to finalize and push"
+
+        ## If the user provided feedback (subsequent iterations):
+
+        **If they asked a question**: Answer it by reading the relevant code files.
+        Show exact file paths and line numbers.
+
+        **If they requested a change**: Make the change, verify it doesn't break anything,
+        and commit:
+        ```bash
+        git add -A
+        git commit -m "fix: address post-verify feedback — {description}"
+        ```
+        Then show what you changed and ask if there's anything else.
+
+        **If they said "done"** (or "ship it", "finalize", "push", "looks good"):
+        Output <promise>FINALIZED</promise>
+
+        **CRITICAL**: Only output <promise>FINALIZED</promise> when the user explicitly
+        says they're done. Questions and change requests are NOT finalization.
+
+        **CRITICAL**: When emitting <promise>FINALIZED</promise>, you MUST also include a
+        summary of any changes made during post-verify iterations. Downstream nodes will
+        only see the output from this final iteration as `$post-verify.output`. If changes
+        were requested and applied, list them. If no changes were made, state "No post-verify
+        changes — approved as-is." Always include this summary before the FINALIZED promise.
+      until: FINALIZED
+      max_iterations: 10
+      interactive: true
+      gate_message: |
+        Review the implementation above. Ask questions, request changes, or say "done" to finalize.
+
+  # ===============================================================
+  # PHASE 10: REPORT — Final summary to user
+  # ===============================================================
+
+  - id: report
+    depends_on: [post-verify]
+    context: fresh
+    prompt: |
+      # Deep Feature Creation — Final Report
+
+      Generate a clear, complete report for the user.
+
+      **Feature summary**: $clarify.output
+      **Implementation**: $implement.output
+      **E2E review**: $e2e-review.output
+      **Self-fix**: $self-fix.output
+      **Verification**: $verify.output
+      **Post-verify changes**: $post-verify.output
+
+      ---
+
+      First check the verification result. If it says INCOMPLETE, warn the user
+      prominently at the top.
+
+      Push the changes:
+      ```bash
+      git push -u origin HEAD 2>&1 || true
+      ```
+
+      Then present the final report:
+
+      ```
+      ================================================================
+      DEEP FEATURE CREATION — COMPLETE
+      ================================================================
+
+      ## Feature
+      {one-line description of what was built}
+
+      ## What Was Built
+      {plain-language summary of the implementation}
+
+      ### Files Created/Changed
+      - `{file}` — {change summary}
+
+      ### Tests
+      - {tests written and what they verify}
+
+      ## Verification
+      {summary from verify phase — all delivered or list what's missing}
+
+      ## Review Results
+      - E2E review: {CLEAN / had N issues, all fixed}
+      - Test suite: {PASS / FAIL}
+
+      ## Recommendations
+      - {manual testing suggestions}
+      - {follow-up features or improvements}
+      - {monitoring advice if applicable}
+      ================================================================
+      ```
